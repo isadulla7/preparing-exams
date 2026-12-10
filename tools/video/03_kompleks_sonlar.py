@@ -52,11 +52,13 @@ def header(s, t):
                              alpha=fade(t, 0, 0.4)))
 
 
-def caption(caps, t):
+def caption(caps, t, idx=None, t_start=None):
     cur = None
     for a, s in caps:
         if t >= a:
             cur = (a, s)
+    if idx is not None:
+        cur = (t_start, caps[idx][1])
     if cur is None:
         return
     a, s = cur
@@ -451,34 +453,82 @@ def s_end(t):
     tx(0.5, 0.34, "isadulla7.github.io/preparing-exams", t, 2, 20, MUT, ha="center")
 
 
+C_END = [(0, "Darsning to'liq matni va mashqlar — saytda. Keyingi dars: 4. Energiya va quvvat.")]
+
 SCENES = [
     ("title", 8, s_title, C_TITLE), ("why", 11, s_why, C_WHY), ("j", 17, s_j, C_J),
     ("plane", 20, s_plane, C_PLANE), ("modphase", 23, s_modphase, C_MODPHASE),
     ("conj", 18, s_conj, C_CONJ), ("euler", 28, s_euler, C_EULER), ("mult", 19, s_mult, C_MULT),
     ("rotate", 24, s_rotate, C_ROT), ("two", 27, s_twoarrows, C_TWO), ("ex", 22, s_examples, C_EX),
-    ("quiz", 14, s_quiz, C_QUIZ), ("kon", 32, s_konspekt, C_KON), ("end", 6, s_end, []),
+    ("quiz", 14, s_quiz, C_QUIZ), ("kon", 32, s_konspekt, C_KON), ("end", 6, s_end, C_END),
 ]
 
 
-def render(idx, only_frame=None):
-    global fig
+import json
+from narration import NARR
+VOICE = os.environ.get("VOICE", "uz-UZ-SardorNeural")
+GAP = 0.5
+
+
+def tts_all():
+    os.makedirs(f"{OUT}/audio", exist_ok=True)
+    res = {}
+    for name, dur, fn, caps in SCENES:
+        assert len(NARR[name]) == len(caps), name
+        ds = []
+        for i, text in enumerate(NARR[name]):
+            mp3 = f"{OUT}/audio/{name}_{i}.mp3"; wav = mp3[:-4] + ".wav"
+            if not os.path.exists(wav):
+                for _ in range(4):
+                    r = subprocess.run(["edge-tts", "--proxy", os.environ["HTTPS_PROXY"], "--voice", VOICE,
+                                        "--rate=-8%", "--text", text, "--write-media", mp3])
+                    if r.returncode == 0 and os.path.getsize(mp3) > 0:
+                        break
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", mp3, "-ar", "44100", "-ac", "1", wav],
+                               check=True)
+            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", wav],
+                                 capture_output=True, text=True).stdout
+            ds.append(float(out))
+        res[name] = ds
+    return res
+
+
+def warp(idx, ds):
     name, dur, fn, caps = SCENES[idx]
+    a = [c[0] for c in caps]
+    n = [0.0]
+    for i in range(1, len(a)):
+        n.append(max(n[i - 1] + 0.25 + ds[i - 1] + GAP, a[i] + (n[i - 1] - a[i - 1])))
+    total = n[-1] + max(dur - a[-1], 0.25 + ds[-1] + 1.0)
+    return a, n, total
+
+
+def render(args, only_frame=None):
+    global fig
+    idx, ds = args
+    name, dur, fn, caps = SCENES[idx]
+    a, n, total = warp(idx, ds)
     fig = plt.figure(figsize=(W / 100, H / 100), dpi=100, facecolor=BG)
+    vpath = f"{OUT}/v_{idx:02d}_{name}.mp4"
     path = f"{OUT}/scene_{idx:02d}_{name}.mp4"
-    n = int(dur * FPS)
+    nfr = int(round(total * FPS))
     proc = None
     if only_frame is None:
         proc = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
                                  "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset",
-                                 "medium", "-crf", "22", "-pix_fmt", "yuv420p", path], stdin=subprocess.PIPE)
-    frames = range(n) if only_frame is None else [int(only_frame * FPS)]
+                                 "medium", "-crf", "22", "-pix_fmt", "yuv420p", vpath], stdin=subprocess.PIPE)
+    frames = range(nfr) if only_frame is None else [int(only_frame * FPS)]
     for f in frames:
-        t = f / FPS
+        T = f / FPS
+        k_i = max(i for i in range(len(n)) if T >= n[i])
+        if k_i + 1 < len(a):
+            t = a[k_i] + (T - n[k_i]) * (a[k_i + 1] - a[k_i]) / (n[k_i + 1] - n[k_i])
+        else:
+            t = a[k_i] + (T - n[k_i])
         fig.clf(); fig.set_facecolor(BG)
         fn(t)
-        caption(caps, t)
-        # global fade in/out per scene
-        k = min(fade(t, 0, 0.4), clip((dur - t) / 0.4))
+        caption(caps, T, k_i, n[k_i] if k_i else 0.0)
+        k = min(fade(T, 0, 0.4), clip((total - T) / 0.4))
         if k < 1:
             fig.add_artist(Rectangle((0, 0), 1, 1, transform=fig.transFigure, color=BG, alpha=1 - k, zorder=100))
         fig.canvas.draw()
@@ -486,9 +536,26 @@ def render(idx, only_frame=None):
             proc.stdin.write(bytes(fig.canvas.buffer_rgba()))
         else:
             fig.savefig(f"{OUT}/preview_{idx:02d}_{name}.png", facecolor=BG)
-    if proc:
-        proc.stdin.close(); proc.wait()
     plt.close(fig)
+    if not proc:
+        return None
+    proc.stdin.close(); proc.wait()
+    # audio track
+    import wave
+    sr = 44100
+    buf = np.zeros(int(nfr / FPS * sr) + 1, dtype=np.float32)
+    for i in range(len(caps)):
+        with wave.open(f"{OUT}/audio/{name}_{i}.wav") as w:
+            x = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32)
+        st = int((n[i] + 0.25) * sr)
+        e = min(len(buf), st + len(x))
+        buf[st:e] += x[: e - st]
+    apath = f"{OUT}/a_{idx:02d}_{name}.wav"
+    with wave.open(apath, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes(np.clip(buf, -32767, 32767).astype(np.int16).tobytes())
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", vpath, "-i", apath, "-c:v", "copy", "-c:a", "aac",
+                    "-b:a", "96k", "-ar", "44100", "-shortest", path], check=True)
     return path
 
 
@@ -497,12 +564,14 @@ if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else "all"
     if mode == "preview":
         tt = float(sys.argv[3]) if len(sys.argv) > 3 else None
+        ds = tts_all()
         for i, sc in enumerate(SCENES):
-            render(i, only_frame=tt if tt is not None else sc[1] * 0.85)
+            render((i, ds[sc[0]]), only_frame=tt if tt is not None else sc[1] * 0.85)
     else:
+        ds = tts_all()
         with Pool(4) as p:
-            paths = p.map(render, range(len(SCENES)))
+            paths = p.map(render, [(i, ds[sc[0]]) for i, sc in enumerate(SCENES)])
         with open(f"{OUT}/list.txt", "w") as fh:
             for pth in paths:
                 fh.write(f"file '{os.path.abspath(pth)}'\n")
-        print("total", sum(s[1] for s in SCENES), "s")
+        print("total", sum(warp(i, ds[sc[0]])[2] for i, sc in enumerate(SCENES)), "s")
